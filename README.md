@@ -7,10 +7,10 @@ authenticated root and expose UP0 announcements and CE128 block history for
 display. Those observations are labeled `peer_announced`.
 
 ```sh
-python -m pip install smoldot-jam==0.1.0
+python -m pip install smoldot-jam
 ```
 
-Release wheels target CPython 3.12–3.14 on Linux x86-64 (manylinux), macOS
+Release wheels target CPython 3.12–3.15 on Linux x86-64 (manylinux), macOS
 arm64, and Windows x64. Source builds use Rust 1.99.1 and the Git dependency
 pinned in `Cargo.toml` and `Cargo.lock`.
 
@@ -36,7 +36,7 @@ See the [native API and trust model](https://github.com/arjanz/smoldot/blob/1771
 
 ## Build and release
 
-From the `jam` directory, use an active Python environment with maturin and
+From the repository root, use an active Python environment with maturin and
 pytest installed.
 
 ```sh
@@ -49,5 +49,5 @@ python -m pytest -q
 The JAM release workflow builds and tests wheels on branch pushes and manual
 runs. Publishing requires a `jam-v<version>` tag matching the version in
 `Cargo.toml`.
-The publish job uses the `PYPI_API_TOKEN` organization secret. The first
-`smoldot-jam` upload requires an account-scoped PyPI token.
+The publish job uses the `PYPI_API_TOKEN` organization secret in the
+`pypi-jam` environment.

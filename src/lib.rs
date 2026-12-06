@@ -699,7 +699,7 @@ async fn run(
     }
 }
 
-#[pymodule]
+#[pymodule(gil_used = true)]
 fn smoldot_jam(module: &Bound<'_, pyo3::types::PyModule>) -> PyResult<()> {
     module.add_class::<JamSmoldotClient>()
 }
