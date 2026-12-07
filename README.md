@@ -47,7 +47,7 @@ python -m pytest -q
 ```
 
 The JAM release workflow builds and tests wheels on branch pushes and manual
-runs. Publishing requires a `jam-v<version>` tag matching the version in
-`Cargo.toml`.
-The publish job uses the `PYPI_API_TOKEN` organization secret in the
-`pypi-jam` environment.
+runs. Pushing a `v<version>` tag, such as `v0.1.1`, publishes to PyPI after
+the wheel and source distribution checks pass. The tag must match the
+package version in `Cargo.toml`. The publish job uses the `PYPI_API_TOKEN`
+organization secret in the `pypi-jam` environment.

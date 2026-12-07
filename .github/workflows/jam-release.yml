@@ -3,7 +3,7 @@ name: JAM package
 on:
   push:
     branches: ['**']
-    tags: ['jam-v*']
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -77,7 +77,7 @@ jobs:
 
           with open('Cargo.toml', 'rb') as manifest:
               version = tomllib.load(manifest)['package']['version']
-          expected = f'jam-v{version}'
+          expected = f'v{version}'
           if os.environ['GITHUB_REF_NAME'] != expected:
               raise SystemExit(f'The package manifest requires tag {expected}')
           PY
@@ -121,7 +121,7 @@ jobs:
 
   publish:
     needs: distributions
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/jam-v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     environment: pypi-jam
     permissions: {}
