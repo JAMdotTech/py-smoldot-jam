@@ -1,6 +1,6 @@
 [package]
 name = "smoldot-jam"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.99.1"
 description = "Python binding for the embedded Graypaper 0.8.1 JAM light client"
@@ -20,5 +20,5 @@ futures-util = "0.3"
 parking_lot = "0.12"
 pyo3 = "=0.30.1"
 serde_json = "1"
-smoldot-jam-core = { package = "smoldot", git = "https://github.com/arjanz/smoldot", rev = "1771e330c9ec4c39f880ac95f02c9474e778e31a", default-features = false, features = ["std"] }
-smoldot-jam-light = { package = "smoldot-light", git = "https://github.com/arjanz/smoldot", rev = "1771e330c9ec4c39f880ac95f02c9474e778e31a", default-features = false, features = ["std"] }
+smoldot-jam-core = { package = "smoldot", git = "https://github.com/arjanz/smoldot", rev = "b0c5b7ab5bc0f77dcfcc1d1b5306abf3f726ace4", default-features = false, features = ["std"] }
+smoldot-jam-light = { package = "smoldot-light", git = "https://github.com/arjanz/smoldot", rev = "b0c5b7ab5bc0f77dcfcc1d1b5306abf3f726ace4", default-features = false, features = ["std"] }

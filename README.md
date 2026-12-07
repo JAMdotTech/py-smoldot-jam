@@ -32,7 +32,16 @@ transfer results to your application through a bounded queue or event-loop
 wakeup. `cancel_request(chain_id, id)` releases the caller's ownership and
 forwards cancellation to the engine. A request ID stays reserved until its
 terminal response arrives. Always call `close()` to join the native worker.
-See the [native API and trust model](https://github.com/arjanz/smoldot/blob/1771e330c9ec4c39f880ac95f02c9474e778e31a/docs/jamsdk-native.md).
+
+Use `submit_work_package(chain_id, request_id, core, package_bytes,
+extrinsics_bytes, timeout_ms)` to submit via direct CE 133. Supply canonical GP
+0.8.1 package bytes and concatenate the extrinsics in manifest order. The
+binding accepts one outstanding submission per chain. Its callback carries a
+`null` result for delivery acknowledgement, and terminal errors carry
+`error.data.sent` to indicate whether delivery may have occurred. The same
+`cancel_request` ownership applies to both request paths.
+
+See the [native API and trust model](https://github.com/arjanz/smoldot/blob/b0c5b7ab5bc0f77dcfcc1d1b5306abf3f726ace4/docs/jamsdk-native.md).
 
 ## Build and release
 

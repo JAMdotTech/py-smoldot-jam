@@ -1,7 +1,7 @@
 //! Bounded Python ownership around the pinned JAM light engine.
 //!
-//! The worker owns all engine handles and moves only JSON text across the
-//! Python/native boundary.
+//! The worker owns all engine handles. Requests can carry JSON or typed CE 133
+//! payloads, and terminal responses use the existing bounded callback path.
 
 use async_channel::{Receiver as AsyncReceiver, Sender as AsyncSender};
 use crossbeam_channel::{bounded, Sender};
@@ -12,7 +12,8 @@ use pyo3::{exceptions, prelude::*};
 use serde_json::Value;
 use smoldot_jam_light::{
     platform::{DefaultPlatform, PlatformRef},
-    AddChainConfig, AddChainConfigJsonRpc, ChainId, Client, HandleRpcError, JsonRpcResponses,
+    AddChainConfig, AddChainConfigJsonRpc, ChainId, Client, HandleRpcError, JamSubmissionError,
+    JsonRpcResponses,
 };
 use std::{
     collections::HashMap,
@@ -22,13 +23,17 @@ use std::{
         Arc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Reply<T> = Sender<Result<T, String>>;
 type Responses = JsonRpcResponses<Arc<DefaultPlatform>>;
 type Response = (u64, Option<String>, Responses);
+type RequestKey = (u64, String);
 const DEFAULT_MAX_MESSAGE_SIZE: usize = 48 * 1024 * 1024;
+const MAX_CE133_PACKAGE_BYTES: usize = 200 * 1024;
+const MAX_CE133_EXTRINSIC_BYTES: usize = 13_791_360;
+const MAX_CE133_TIMEOUT_MS: u64 = 30_000;
 // Matches the pinned JAM JSON-RPC frontend's input limit.
 const MAX_RPC_REQUEST_BYTES: usize = 64 * 1024;
 const CANCEL_PREFIX: &str = r#"{"jsonrpc":"2.0","method":"jam_cancel","params":["#;
@@ -46,6 +51,14 @@ enum Command {
         request: String,
         id: Value,
     },
+    Submit {
+        key: RequestKey,
+        id: Value,
+        core: u16,
+        package: Vec<u8>,
+        extrinsics: Vec<u8>,
+        deadline: Instant,
+    },
     Remove {
         chain: u64,
         reply: Reply<()>,
@@ -59,6 +72,18 @@ enum RequestState {
     CancelBeforeSend,
     CancelPending,
     CancelSent,
+    SubmissionQueued,
+    SubmissionActive,
+    SubmissionCancelPending,
+}
+
+impl RequestState {
+    fn is_submission(self) -> bool {
+        matches!(
+            self,
+            Self::SubmissionQueued | Self::SubmissionActive | Self::SubmissionCancelPending
+        )
+    }
 }
 
 struct Shared {
@@ -67,7 +92,7 @@ struct Shared {
     chains: Mutex<HashMap<u64, bool>>,
     // A canceled ID remains reserved until the engine acknowledges its end.
     // This prevents a late response from releasing a newer same-ID request.
-    pending: Mutex<HashMap<(u64, String), RequestState>>,
+    pending: Mutex<HashMap<RequestKey, RequestState>>,
     max_pending: usize,
     max_size: usize,
 }
@@ -90,6 +115,26 @@ impl Shared {
         self.pending.lock().retain(|(owner, _), _| *owner != chain);
     }
 
+    fn reserve_submission(&self, key: RequestKey) -> PyResult<()> {
+        let mut pending = self.pending.lock();
+        if pending.contains_key(&key) {
+            return Err(exceptions::PyValueError::new_err(
+                "request ID is already owned by this chain",
+            ));
+        }
+        if pending.len() >= self.max_pending
+            || pending
+                .iter()
+                .any(|((chain, _), state)| *chain == key.0 && state.is_submission())
+        {
+            return Err(exceptions::PyBufferError::new_err(
+                "JAM submission capacity is occupied",
+            ));
+        }
+        pending.insert(key, RequestState::SubmissionQueued);
+        Ok(())
+    }
+
     fn cancel(&self, chain: u64, id: &Value) -> bool {
         let mut pending = self.pending.lock();
         let Some(state) = pending.get_mut(&(chain, id.to_string())) else {
@@ -98,6 +143,9 @@ impl Shared {
         match state {
             RequestState::Queued => *state = RequestState::CancelBeforeSend,
             RequestState::Sent => *state = RequestState::CancelPending,
+            RequestState::SubmissionQueued | RequestState::SubmissionActive => {
+                *state = RequestState::SubmissionCancelPending
+            }
             _ => return false,
         }
         true
@@ -308,7 +356,7 @@ impl JamSmoldotClient {
         Ok(())
     }
 
-    /// Release local ownership and ask the native read scheduler to cancel.
+    /// Cancel the exact queued or active request for this chain and ID.
     /// Late acknowledgments still reach the callback for unsubscribe cleanup.
     fn cancel_request(&self, chain_id: u64, request_id: &Bound<'_, PyAny>) -> PyResult<()> {
         let id = python_id(request_id)?;
@@ -321,6 +369,66 @@ impl JamSmoldotClient {
                 .is_err_and(|error| error.is_closed())
         {
             return Err(exceptions::PyRuntimeError::new_err("JAM owner is closed"));
+        }
+        Ok(())
+    }
+
+    /// Queue a binary CE 133 submission and report its result through the callback.
+    /// The caller validates the canonical package and the ordered extrinsics.
+    fn submit_work_package(
+        &self,
+        chain_id: u64,
+        request_id: &Bound<'_, PyAny>,
+        core: u16,
+        package_bytes: &[u8],
+        extrinsics_bytes: &[u8],
+        timeout_ms: u64,
+    ) -> PyResult<()> {
+        self.shared.ensure_open()?;
+        if package_bytes.is_empty()
+            || package_bytes.len() > MAX_CE133_PACKAGE_BYTES
+            || extrinsics_bytes.len() > MAX_CE133_EXTRINSIC_BYTES
+            || package_bytes.len() + extrinsics_bytes.len() > self.shared.max_size
+        {
+            return Err(exceptions::PyValueError::new_err(
+                "CE 133 payload exceeds native size limits or is empty",
+            ));
+        }
+        if timeout_ms == 0 {
+            return Err(exceptions::PyValueError::new_err(
+                "CE 133 timeout must be positive",
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.min(MAX_CE133_TIMEOUT_MS));
+        let id = python_id(request_id)?;
+        let key = (chain_id, id.to_string());
+        if key.1.len() > MAX_RPC_REQUEST_BYTES {
+            return Err(exceptions::PyValueError::new_err(
+                "request ID exceeds the native message limit",
+            ));
+        }
+        let chains = self.shared.chains.lock();
+        if !chains.contains_key(&chain_id) {
+            return Err(exceptions::PyKeyError::new_err("unknown JAM chain ID"));
+        }
+        self.shared.reserve_submission(key.clone())?;
+        // The large owned buffers are allocated only after admission succeeds.
+        if self
+            .commands
+            .try_send(Command::Submit {
+                key: key.clone(),
+                id,
+                core,
+                package: package_bytes.to_vec(),
+                extrinsics: extrinsics_bytes.to_vec(),
+                deadline,
+            })
+            .is_err()
+        {
+            self.shared.pending.lock().remove(&key);
+            return Err(exceptions::PyBufferError::new_err(
+                "JAM command queue is full or closed",
+            ));
         }
         Ok(())
     }
@@ -379,7 +487,15 @@ impl JamSmoldotClient {
             .pending
             .lock()
             .values()
-            .filter(|state| matches!(state, RequestState::Queued | RequestState::Sent))
+            .filter(|state| {
+                matches!(
+                    state,
+                    RequestState::Queued
+                        | RequestState::Sent
+                        | RequestState::SubmissionQueued
+                        | RequestState::SubmissionActive
+                )
+            })
             .count()
     }
 }
@@ -497,11 +613,45 @@ fn response(chain: u64, mut stream: Responses) -> BoxFuture<'static, Response> {
     .boxed()
 }
 
+struct ActiveSubmission {
+    key: RequestKey,
+    id: Value,
+    sent: Arc<AtomicBool>,
+    operation: BoxFuture<'static, Result<(), JamSubmissionError>>,
+}
+
+fn finish_submission(
+    shared: &Shared,
+    callback: &Py<PyAny>,
+    key: &RequestKey,
+    id: Value,
+    result: Result<(), JamSubmissionError>,
+) -> Result<(), String> {
+    shared.pending.lock().remove(key);
+    let response = match result {
+        Ok(()) => serde_json::json!({"jsonrpc":"2.0", "id":id, "result":null}),
+        Err(error) => serde_json::json!({
+            "jsonrpc":"2.0", "id":id,
+            "error":{"code":error.code,"message":error.message,"data":{"sent":error.sent}},
+        }),
+    };
+    invoke(callback, &response.to_string())
+}
+
+fn submission_cancelled(sent: bool) -> JamSubmissionError {
+    JamSubmissionError {
+        code: -32800,
+        message: "JAM submission cancelled",
+        sent,
+    }
+}
+
 enum Event {
     Stop,
     WakeCancellation,
     Command(Command),
     Response(Response),
+    SubmissionFinished(Result<(), JamSubmissionError>),
 }
 
 async fn run(
@@ -517,7 +667,26 @@ async fn run(
     let mut chains: HashMap<u64, ChainId> = HashMap::new();
     let mut next_chain = 0u64;
     let mut responses = FuturesUnordered::<BoxFuture<'static, Response>>::new();
+    let mut submission: Option<ActiveSubmission> = None;
     loop {
+        let submission_cancelled_by_owner = submission.as_ref().is_some_and(|active| {
+            shared.pending.lock().get(&active.key) == Some(&RequestState::SubmissionCancelPending)
+        });
+        if submission_cancelled_by_owner {
+            let ActiveSubmission {
+                key,
+                id,
+                operation,
+                sent,
+            } = submission.take().expect("active submission");
+            // The future owns the stream. Release it before reporting completion.
+            drop(operation);
+            let result = Err(submission_cancelled(sent.load(Ordering::Acquire)));
+            if let Err(error) = finish_submission(shared, callback, &key, id, result) {
+                *shared.fatal.lock() = Some(error);
+                break;
+            }
+        }
         let retry = match shared.forward_cancellations(|chain, message| match chains.get(&chain) {
             Some(native) => engine.json_rpc_request(message, *native),
             None => Ok(()),
@@ -551,13 +720,23 @@ async fn run(
                     },
                 ),
                 future::or(
-                    async { commands.recv().await.map_or(Event::Stop, Event::Command) },
                     async {
-                        if responses.is_empty() {
-                            future::pending::<()>().await;
+                        match submission.as_mut() {
+                            Some(active) => {
+                                Event::SubmissionFinished((&mut active.operation).await)
+                            }
+                            None => future::pending().await,
                         }
-                        Event::Response(responses.next().await.expect("nonempty response set"))
                     },
+                    future::or(
+                        async { commands.recv().await.map_or(Event::Stop, Event::Command) },
+                        async {
+                            if responses.is_empty() {
+                                future::pending::<()>().await;
+                            }
+                            Event::Response(responses.next().await.expect("nonempty response set"))
+                        },
+                    ),
                 ),
             ),
         )
@@ -652,7 +831,71 @@ async fn run(
                     }
                 }
             }
+            Event::Command(Command::Submit {
+                key,
+                id,
+                core,
+                package,
+                extrinsics,
+                deadline,
+            }) => {
+                let ready = {
+                    let mut pending = shared.pending.lock();
+                    match pending.get_mut(&key) {
+                        Some(state @ RequestState::SubmissionQueued) => {
+                            *state = RequestState::SubmissionActive;
+                            true
+                        }
+                        Some(RequestState::SubmissionCancelPending) => false,
+                        _ => continue, // Chain removal already retired this command.
+                    }
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let result = if !ready {
+                    Err(submission_cancelled(false))
+                } else if remaining.is_zero() {
+                    Err(JamSubmissionError {
+                        code: -32048,
+                        message: "JAM submission deadline elapsed",
+                        sent: false,
+                    })
+                } else if let Some(native) = chains.get(&key.0) {
+                    let sent = Arc::new(AtomicBool::new(false));
+                    let operation = engine.jam_submit_work_package(
+                        *native,
+                        core,
+                        package,
+                        extrinsics,
+                        remaining,
+                        sent.clone(),
+                    );
+                    debug_assert!(submission.is_none());
+                    submission = Some(ActiveSubmission {
+                        key,
+                        id,
+                        sent,
+                        operation,
+                    });
+                    continue;
+                } else {
+                    Err(JamSubmissionError {
+                        code: -32041,
+                        message: "unknown JAM chain ID",
+                        sent: false,
+                    })
+                };
+                if let Err(error) = finish_submission(shared, callback, &key, id, result) {
+                    *shared.fatal.lock() = Some(error);
+                    break;
+                }
+            }
             Event::Command(Command::Remove { chain, reply }) => {
+                if submission
+                    .as_ref()
+                    .is_some_and(|active| active.key.0 == chain)
+                {
+                    submission = None;
+                }
                 let result = chains
                     .remove(&chain)
                     .map(|native| {
@@ -661,6 +904,14 @@ async fn run(
                     })
                     .ok_or_else(|| "unknown JAM chain ID".to_string());
                 let _ = reply.try_send(result);
+            }
+            Event::SubmissionFinished(result) => {
+                let ActiveSubmission { key, id, .. } =
+                    submission.take().expect("active submission");
+                if let Err(error) = finish_submission(shared, callback, &key, id, result) {
+                    *shared.fatal.lock() = Some(error);
+                    break;
+                }
             }
             Event::Response((chain, Some(message), stream)) => {
                 if !chains.contains_key(&chain) {
@@ -672,7 +923,14 @@ async fn run(
                 }
                 if let Ok(value) = serde_json::from_str::<Value>(&message) {
                     if let Some(id) = value.get("id") {
-                        shared.pending.lock().remove(&(chain, id.to_string()));
+                        let key = (chain, id.to_string());
+                        let mut pending = shared.pending.lock();
+                        if pending
+                            .get(&key)
+                            .is_some_and(|state| !state.is_submission())
+                        {
+                            pending.remove(&key);
+                        }
                     }
                 }
                 if let Err(error) = invoke(callback, &message) {
@@ -689,6 +947,7 @@ async fn run(
             }
         }
     }
+    drop(submission);
     for (_, native) in chains {
         let _ = engine.remove_chain(native);
     }

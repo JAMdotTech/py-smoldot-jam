@@ -2008,9 +2008,9 @@ dependencies = [
 
 [[package]]
 name = "rcgen"
-version = "0.14.10"
+version = "0.14.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
+checksum = "57f6d249aad744e274e682777a50283a225a32705394ee6d5fcc01efa25e4055"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -2383,7 +2383,7 @@ dependencies = [
 [[package]]
 name = "smoldot"
 version = "5.0.0"
-source = "git+https://github.com/arjanz/smoldot?rev=1771e330c9ec4c39f880ac95f02c9474e778e31a#1771e330c9ec4c39f880ac95f02c9474e778e31a"
+source = "git+https://github.com/arjanz/smoldot?rev=b0c5b7ab5bc0f77dcfcc1d1b5306abf3f726ace4#b0c5b7ab5bc0f77dcfcc1d1b5306abf3f726ace4"
 dependencies = [
  "ark-bls12-381",
  "ark-ec",
@@ -2437,7 +2437,7 @@ dependencies = [
 
 [[package]]
 name = "smoldot-jam"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-channel",
  "crossbeam-channel",
@@ -2453,7 +2453,7 @@ dependencies = [
 [[package]]
 name = "smoldot-light"
 version = "3.0.0"
-source = "git+https://github.com/arjanz/smoldot?rev=1771e330c9ec4c39f880ac95f02c9474e778e31a#1771e330c9ec4c39f880ac95f02c9474e778e31a"
+source = "git+https://github.com/arjanz/smoldot?rev=b0c5b7ab5bc0f77dcfcc1d1b5306abf3f726ace4#b0c5b7ab5bc0f77dcfcc1d1b5306abf3f726ace4"
 dependencies = [
  "async-channel",
  "async-lock",
@@ -2475,8 +2475,11 @@ dependencies = [
  "p256",
  "parking_lot",
  "pin-project",
+ "quinn",
  "rand 0.8.8",
  "rand_chacha",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2489,6 +2492,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "wtransport",
+ "x509-parser",
  "zeroize",
 ]
 

@@ -6,6 +6,7 @@ import hashlib
 from importlib.metadata import metadata, version
 import json
 from pathlib import Path
+from queue import Queue
 import threading
 import unittest
 
@@ -30,7 +31,7 @@ def specification():
 
 class JamBindingTests(unittest.TestCase):
     def test_installed_wheel_advertises_the_engine_protocol(self):
-        self.assertEqual(version("smoldot-jam"), "0.1.1")
+        self.assertEqual(version("smoldot-jam"), "0.1.2")
         python_range = metadata("smoldot-jam")["Requires-Python"]
         self.assertEqual({bound.strip() for bound in python_range.split(",")}, {">=3.12", "<3.16"})
         self.assertEqual(JamSmoldotClient.PROTOCOL_VERSION, "0.8.1")
@@ -209,6 +210,58 @@ class JamBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "callback failed"):
             client.close()
         self.assertTrue(client.closed)
+
+    def test_binary_submission_owns_its_id_until_queued_cancellation_settles(self):
+        spec, expected = specification()
+        held = threading.Event()
+        release = threading.Event()
+        replies = Queue()
+
+        def callback(message):
+            reply = json.loads(message)
+            if reply.get("id") == "hold":
+                held.set()
+                if not release.wait(5):
+                    raise TimeoutError("test failed to release native owner")
+            else:
+                replies.put(reply)
+
+        client = JamSmoldotClient(callback)
+        try:
+            chain = client.add_chain(spec, expected)
+            client.json_rpc_request(chain, '{"jsonrpc":"2.0","id":"hold","method":"rpc_methods"}')
+            self.assertTrue(held.wait(5))
+            # Together the two frames exceed the local JSON-RPC frontend cap.
+            package = bytes(70 * 1024)
+            extrinsics = bytes(128 * 1024)
+            client.submit_work_package(chain, 0, 0, package, extrinsics, 10_000)
+            read = '{"jsonrpc":"2.0","id":0,"method":"rpc_methods"}'
+            with self.assertRaisesRegex(ValueError, "already owned"):
+                client.json_rpc_request(chain, read)
+            with self.assertRaisesRegex(BufferError, "submission capacity"):
+                client.submit_work_package(chain, "0", 0, package, extrinsics, 10_000)
+
+            client.cancel_request(chain, 0)
+            with self.assertRaisesRegex(ValueError, "already owned"):
+                client.json_rpc_request(chain, read)
+            release.set()
+            cancelled = replies.get(timeout=5)
+            self.assertEqual(cancelled["id"], 0)
+            self.assertEqual(cancelled["error"]["code"], -32800)
+            self.assertIs(cancelled["error"]["data"]["sent"], False)
+            client.json_rpc_request(chain, read)
+            response = replies.get(timeout=5)
+            self.assertEqual(response["id"], 0)
+            self.assertIn("result", response)
+
+            client.submit_work_package(chain, "invalid-core", 2, package, extrinsics, 10_000)
+            invalid = replies.get(timeout=5)
+            self.assertEqual(invalid["id"], "invalid-core")
+            self.assertEqual(invalid["error"]["code"], -32602)
+            self.assertIs(invalid["error"]["data"]["sent"], False)
+        finally:
+            release.set()
+            client.close()
 
 
 if __name__ == "__main__":
